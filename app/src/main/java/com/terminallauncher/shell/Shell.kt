@@ -70,6 +70,16 @@ class Shell(
         private const val KEY_HOST_KEY = "ssh_key_"        // + the computer: its key type and fingerprint
         private const val KEY_HOST_USER = "ssh_user_"      // + the computer: who logged in there last
         private const val MAX_HOSTS = 8
+        private const val LINE_ROWS = 24
+        private const val KEY_TERM_SIZE = "term_size"
+
+        /** The size of a full terminal's text in sp: the smallest, the one it starts at, and the largest. */
+        const val TERM_SIZE_MIN = 7f
+        const val TERM_SIZE_DEFAULT = 12f
+        const val TERM_SIZE_MAX = 28f
+
+        /** How long Tailscale is given to connect or disconnect before the user is sent to its app. */
+        private const val TAILNET_WAIT_MS = 8_000L
 
         /** `ssh` asks for the launcher password again once it has been this long since it was typed. */
         private const val SSH_GRACE_MS = 5 * 60_000L
@@ -128,6 +138,8 @@ class Shell(
             "screen shows your time on the phone",
             "screen budget 2h sets a daily budget",
             "look changes how the terminal looks",
+            "tailscale up connects your tailnet",
+            "hold the screen in ssh to copy text",
         )
         private val SHELL_PROMPT = Prompt("$ ", PromptKind.SHELL)
         private val LOGIN_PROMPT = Prompt("password: ", PromptKind.LOGIN, mask = true)
@@ -185,11 +197,30 @@ class Shell(
     /** How many characters fit on a line. The UI sets it, and a remote shell is told. */
     var columns: Int = WRAP
 
+    /**
+     * How many columns and rows a full terminal would have if one opened now. The UI sets it, so a
+     * remote program starts at the right size instead of being resized a moment later.
+     */
+    var fullGrid: Pair<Int, Int>? = null
+
     /** What ↑ recalls: the launcher's commands, or during a remote session what was typed there. */
     val history: List<String> get() = session?.takeIf { it.open }?.recall ?: hist
 
     /** The computer a remote session is on, or null when there is none. */
-    val remoteHost: String? get() = session?.takeIf { it.open }?.target?.host
+    val remoteHost: String? get() = session?.takeIf { it.open && !locked }?.target?.host
+
+    /**
+     * The full terminal of a remote session, while there is one to show. The UI draws it in place of
+     * the lines and the prompt. A locked terminal shows nothing of it.
+     */
+    val screen: RemoteScreen? get() = if (locked) null else session?.takeIf { it.drawn }?.link?.screen
+
+    /** The size of a full terminal's text, in sp. Pinching the terminal changes it. */
+    var termSize: Float = store.get(KEY_TERM_SIZE)?.toFloatOrNull()?.coerceIn(TERM_SIZE_MIN, TERM_SIZE_MAX) ?: TERM_SIZE_DEFAULT
+        set(value) {
+            field = value.coerceIn(TERM_SIZE_MIN, TERM_SIZE_MAX)
+            store.put(KEY_TERM_SIZE, field.toString())
+        }
 
     private val hist = ArrayList<String>()
     private val commands = LinkedHashMap<String, Command>()
@@ -214,6 +245,13 @@ class Shell(
 
     /** When the launcher password was last typed. */
     private var authAt = 0L
+
+    /** What became of a session that ended while the terminal was locked, said at the next login. */
+    private var missed: Pair<String, Boolean>? = null
+
+    /** Tailscale was asked to connect or disconnect, and the terminal is waiting to see it happen. */
+    private class TailWait(val up: Boolean, val until: Long, val ticket: Int, val then: (() -> Unit)?)
+    private var tailWait: TailWait? = null
 
     /**
      * A command that is waiting for an answer from the network. While it waits the terminal takes no
@@ -311,10 +349,13 @@ class Shell(
             }
             return
         }
-        val s = session ?: return
+        // a session that outlived the screen is out of reach until the password is typed
+        val s = session?.takeIf { !locked } ?: return
         when (key) {
-            KEY_INTERRUPT -> if (s.open) s.interrupt("") else s.drop()
-            KEY_END -> if (s.open) s.link.press(RemoteKey.END)
+            // a full terminal is sent its keys by the UI: here it can only be left
+            KEY_INTERRUPT, KEY_END -> if (s.drawn) return else if (key == KEY_END) {
+                if (s.open) s.link.press(RemoteKey.END)
+            } else if (s.open) s.interrupt("") else s.drop()
             KEY_DISCONNECT, KEY_CANCEL -> s.drop()
             else -> return
         }
@@ -337,8 +378,10 @@ class Shell(
      */
     fun lock(): Boolean {
         asleep = true
-        // A remote session does not outlast the screen, whether or not the terminal locks.
-        if (session != null) {
+        // A line session does not outlast the screen, whether or not the terminal locks. A full
+        // terminal does, as it would on a computer whose screen is locked: it is hidden until the
+        // next login, and what runs in it carries on.
+        if (session != null && session?.drawn != true) {
             hangUp()
             pending = null
             prompt = SHELL_PROMPT
@@ -373,6 +416,7 @@ class Shell(
 
     /** Call about once a second while visible: ends a lockout when its time is up. */
     fun tick() {
+        tailTick()
         if (!locked) return
         if (waitingForPhone) {
             // Android was unlocked some other way while it was asking, such as from a notification.
@@ -410,7 +454,7 @@ class Shell(
 
     fun candidates(input: String): Candidates? {
         if (waitingFor != 0) return Candidates(input.length, "", listOf(Candidate(KEY_CANCEL, ChipKind.KEY)))
-        session?.let { s ->
+        session?.takeIf { !locked }?.let { s ->
             // Nothing to complete on another computer. The chips are the keys a phone keyboard lacks.
             val keys = when {
                 !s.open -> listOf(KEY_CANCEL)
@@ -461,6 +505,7 @@ class Shell(
             word == "notifs" -> if (firstArg) lastWord(listOf("clear")) else none
             word == "unalias" -> if (firstArg) lastWord(aliases.keys.toList()) else none
             word == "setup" -> if (firstArg) lastWord(phone.setup().map { it.key }) else none
+            word == "tailscale" || word == "tailnet" -> if (firstArg) lastWord(listOf("up", "down", "open")) else none
             word == "ssh" -> when {
                 firstArg -> lastWord(hosts() + listOf("key", "forget"))
                 arg.startsWith("forget ") -> lastWord(hosts().map { it.substringAfter('@') }.distinct())
@@ -636,7 +681,7 @@ class Shell(
     }
 
     private fun showLock(note: String? = null) {
-        hangUp()
+        if (session?.drawn != true) hangUp()
         stopWaiting()
         toLockHeader()
         locked = true
@@ -708,7 +753,8 @@ class Shell(
         waitingForPhone = false
         pending = null
         stopWaiting()
-        prompt = SHELL_PROMPT
+        // a full terminal that was running behind the lock takes the screen back
+        prompt = if (session?.drawn == true) null else SHELL_PROMPT
         page(emptyList())
         val last = store.get(KEY_LAST_LOGIN)?.toLongOrNull()
         if (store.get(KEY_SEEN) == null) {
@@ -723,6 +769,8 @@ class Shell(
             motd()
         }
         print()
+        missed?.let { (message, error) -> print(message, if (error) Style.ERR else Style.DIM) }
+        missed = null
         store.put(KEY_LAST_LOGIN, now().toString())
     }
 
@@ -752,6 +800,9 @@ class Shell(
             status += if (it.isEmpty()) Span("nothing new", Style.DIM) else Span("${it.size} new", Style.APP, "notifs")
         }
         status += Span(if (phone.wifiOn()) "wifi" else "wifi off", Style.DIM)
+        phone.tailnet().takeIf { it.installed }?.let {
+            status += if (it.up) Span("tailnet", Style.OK, "tailscale") else Span("tailnet off", Style.DIM, "tailscale")
+        }
         phone.torch()?.let { status += Span(if (it) "torch on" else "torch off", Style.DIM) }
         add(TextLine(status.flatMapIndexed { i, s -> if (i == 0) listOf(s) else listOf(Span(" · ", Style.DIM), s) }))
 
@@ -955,6 +1006,9 @@ class Shell(
     private inner class Session(val target: Target, val install: String?) : LinkEvents {
         lateinit var link: Link
         var open = false
+
+        /** Logged in to a full terminal: the UI draws it, and nothing of it passes through here. */
+        val drawn: Boolean get() = open && link.screen != null
         val recall = ArrayList<String>()
         private val text = RemoteText()
 
@@ -1089,7 +1143,7 @@ class Shell(
                     link.send(installLine(install))
                 }
             }
-            showPrompt()
+            if (drawn) prompt = null else showPrompt()
             onChange()
         }
 
@@ -1118,6 +1172,11 @@ class Shell(
         override fun closed(reason: String?) {
             if (!live) return
             session = null
+            if (locked) {
+                // nothing may print on the lock page: it is said after the next login
+                missed = if (reason != null) "ssh: $reason" to true else "Connection to ${target.host} closed." to false
+                return
+            }
             when {
                 reason != null -> finish("ssh: $reason", error = true)
                 open -> finish("Connection to ${target.host} closed.", error = false)
@@ -1138,15 +1197,24 @@ class Shell(
             "grep -qxF '$key' $file && echo 'Key installed. The next login needs no password.'; exit\n"
     }
 
-    /** Reads `[user@]host[:port] [-p port] [-l user]`. Prints what is wrong and returns null if it cannot. */
-    private fun parseTarget(cmd: String, args: List<String>): Triple<String?, String, Int>? {
-        fun fail(message: String): Triple<String?, String, Int>? {
+    /** What was typed after `ssh`: where to, as whom, and what for. */
+    private class Dial(val user: String?, val host: String, val port: Int, val command: String?, val lines: Boolean)
+
+    /**
+     * Reads `[-p port] [-l user] [-T] [user@]host[:port] [command]`. Options may also follow the
+     * computer, and what comes after them is the command to run there. Prints what is wrong and
+     * returns null if it cannot.
+     */
+    private fun parseTarget(cmd: String, args: List<String>): Dial? {
+        fun fail(message: String): Dial? {
             print("$cmd: $message", Style.ERR)
             return null
         }
         var user: String? = null
         var port: Int? = null
         var spec: String? = null
+        var lines = false
+        var command: String? = null
         var i = 0
         while (i < args.size) {
             val a = args[i]
@@ -1156,9 +1224,15 @@ class Shell(
                     if (a == "-l") user = value
                     else port = value.toIntOrNull()?.takeIf { it in 1..65535 } ?: return fail("no port '$value'")
                 }
+                a == "-T" -> lines = true
+                a == "-t" -> lines = false
                 a.startsWith("-") -> return fail("no option $a")
                 spec == null -> spec = a
-                else -> return fail("log in first, then type the command there")
+                else -> {
+                    // the first word after the computer that is not an option starts the command
+                    command = args.drop(i).joinToString(" ")
+                    i = args.size
+                }
             }
             i++
         }
@@ -1174,16 +1248,25 @@ class Shell(
             host = host.substringBefore(':')
         }
         if (host.isEmpty() || user?.isEmpty() == true) return fail("which computer?")
-        return Triple(user, host.lowercase(), port ?: 22)
+        return Dial(user, host.lowercase(), port ?: 22, command, lines)
     }
 
-    /** Works out who to log in as, then connects. With [install], the session only adds that key and leaves. */
+    /**
+     * Works out who to log in as, then connects. With [install], the session only adds that key and
+     * leaves. Otherwise the far end is given a full terminal, unless `-T` asked for plain lines.
+     */
     private fun sshTo(cmd: String, args: List<String>, install: String? = null) {
-        val (user, host, port) = parseTarget(cmd, args) ?: return
-        val known = user ?: store.get(KEY_HOST_USER + Target("", host, port).place)
-        if (known != null) connect(Target(known, host, port), install)
+        val to = parseTarget(cmd, args) ?: return
+        if (install != null && to.command != null) {
+            print("$cmd: it takes a computer and nothing after it", Style.ERR)
+            return
+        }
+        val full = install == null && !to.lines
+        val known = to.user ?: store.get(KEY_HOST_USER + Target("", to.host, to.port).place)
+        if (known != null) connect(Target(known, to.host, to.port), install, full, to.command)
         else ask("login as: ", mask = false) { name ->
-            if (name.isBlank()) print("$cmd: no user given", Style.ERR) else connect(Target(name.trim(), host, port), install)
+            if (name.isBlank()) print("$cmd: no user given", Style.ERR)
+            else connect(Target(name.trim(), to.host, to.port), install, full, to.command)
         }
     }
 
@@ -1191,7 +1274,7 @@ class Shell(
      * The phone holds a key to other computers, so `ssh` wants the launcher password again unless it
      * was typed a moment ago, the way `sudo` does. With no password set there is nothing to ask.
      */
-    private fun connect(target: Target, install: String?) {
+    private fun connect(target: Target, install: String?, full: Boolean, command: String?) {
         val r = remote
         if (r == null) {
             print("ssh: not available here", Style.ERR)
@@ -1199,18 +1282,101 @@ class Shell(
             ask("launcher password: ") { typed ->
                 if (vault.matches(typed)) {
                     authAt = now()
-                    dial(r, target, install)
+                    reach(r, target, install, full, command)
                 } else print("ssh: wrong launcher password", Style.ERR)
             }
-        } else dial(r, target, install)
+        } else reach(r, target, install, full, command)
     }
 
-    private fun dial(r: Remote, target: Target, install: String?) {
+    /**
+     * Connects, by way of the tailnet if that is where the computer is. A computer known by a bare
+     * name or a tailnet address cannot be found while Tailscale is off, so it is turned on first.
+     */
+    private fun reach(r: Remote, target: Target, install: String?, full: Boolean, command: String?) {
+        val net = phone.tailnet()
+        if (net.installed && !net.up && onTailnet(target.host) && phone.tailscale(true)) {
+            val ticket = wait("ssh", "the tailnet is down: starting tailscale…")
+            tailWait = TailWait(true, now() + TAILNET_WAIT_MS, ticket) { dial(r, target, install, full, command) }
+        } else dial(r, target, install, full, command)
+    }
+
+    private fun dial(r: Remote, target: Target, install: String?, full: Boolean, command: String?) {
         print("connecting to ${target.place}…", Style.DIM)
         val s = Session(target, install)
         session = s
         prompt = null
-        s.link = r.open(target, columns, store.get(KEY_HOST_KEY + target.place)?.substringBefore(' '), s)
+        // a full terminal's text is smaller than the launcher's, so more of it fits
+        val (wide, tall) = fullGrid?.takeIf { full } ?: (columns to LINE_ROWS)
+        s.link = r.open(target, wide, tall, store.get(KEY_HOST_KEY + target.place)?.substringBefore(' '), s, full, command)
+    }
+
+    /* ---------------- tailscale ---------------- */
+
+    /** A name with no dot in it, a `.ts.net` name, or an address from the range Tailscale hands out. */
+    private fun onTailnet(host: String): Boolean {
+        if (host.endsWith(".ts.net")) return true
+        val parts = host.split('.')
+        if (parts.size == 1) return ':' !in host && host != "localhost"
+        val octets = parts.map { it.toIntOrNull() }
+        return parts.size == 4 && octets[0] == 100 && (octets[1] ?: 0) in 64..127
+    }
+
+    private fun tailnetLine(net: Tailnet) {
+        if (net.up) row(Span("tailnet up", Style.OK), Span(net.address?.let { " · this phone is $it" } ?: "", Style.DIM))
+        else row(Span("tailnet down", Style.ERR), Span(" · ", Style.DIM), Span("tailscale up", Style.APP, "tailscale up"))
+    }
+
+    private fun tailscale(args: List<String>) {
+        val net = phone.tailnet()
+        val word = args.firstOrNull()?.lowercase()
+        when {
+            !net.installed -> print("tailscale: the Tailscale app is not on this phone", Style.ERR)
+            word == null || word == "status" -> {
+                tailnetLine(net)
+                if (net.up) row(Span("tailscale down".padEnd(17), Style.APP, "tailscale down"), Span("disconnect", Style.DIM))
+                row(Span("tailscale open".padEnd(17), Style.APP, "tailscale open"), Span("its app", Style.DIM))
+                if (net.up && hosts().isNotEmpty()) choices(hosts(), "", "ssh")
+            }
+            word == "open" -> if (phone.openTailscale()) print("opening tailscale", Style.DIM) else print("tailscale: could not open the app", Style.ERR)
+            word == "up" || word == "down" -> {
+                val up = word == "up"
+                if (net.up == up) tailnetLine(net)
+                else if (!phone.tailscale(up)) tailscaleStuck(up)
+                else {
+                    val ticket = wait("tailscale", if (up) "connecting to the tailnet…" else "leaving the tailnet…")
+                    tailWait = TailWait(up, now() + TAILNET_WAIT_MS, ticket, null)
+                }
+            }
+            else -> print("usage: tailscale [up|down|open]", Style.ERR)
+        }
+    }
+
+    /** Tailscale did not do as it was asked. Its app is where the switch is. */
+    private fun tailscaleStuck(up: Boolean) {
+        print(if (up) "tailscale did not connect by itself." else "tailscale did not disconnect by itself.", Style.ERR)
+        row(Span("use its switch: ", Style.DIM), Span("tailscale open", Style.APP, "tailscale open"))
+    }
+
+    /** Once a second: has Tailscale done what it was asked? */
+    private fun tailTick() {
+        val w = tailWait ?: return
+        if (waitingFor != w.ticket) {               // cancelled, or the terminal locked
+            tailWait = null
+            return
+        }
+        val net = phone.tailnet()
+        if (net.up == w.up) {
+            tailWait = null
+            answered(w.ticket)
+            tailnetLine(net)
+            w.then?.invoke()
+            onChange()
+        } else if (now() >= w.until) {
+            tailWait = null
+            answered(w.ticket)
+            tailscaleStuck(w.up)
+            onChange()
+        }
     }
 
     private fun sshKey(copy: Boolean) {
@@ -1977,7 +2143,8 @@ class Shell(
         def("ssh", "system", "ssh <user@host>", "remote shell") { args, _ ->
             when (args.firstOrNull()?.lowercase()) {
                 null -> {
-                    print("usage: ssh [user@]host [-p port]", Style.DIM)
+                    print("usage: ssh [user@]host [-p port] [command]", Style.DIM)
+                    phone.tailnet().takeIf { it.installed }?.let { tailnetLine(it) }
                     choices(hosts(), "", "ssh")
                     row(Span("ssh key".padEnd(17), Style.APP, "ssh key"), Span("this phone's key", Style.DIM))
                     row(Span("ssh-copy-id".padEnd(17), Style.APP, fill = "ssh-copy-id "), Span("put it on a host", Style.DIM))
@@ -1996,6 +2163,8 @@ class Shell(
                 else -> sshTo("ssh", args)
             }
         }
+        def("tailscale", "system", "tailscale [up|down]", "the tailnet") { args, _ -> tailscale(args) }
+        def("tailnet", null, "", "") { args, _ -> tailscale(args) }
         def("ssh-copy-id", null, "ssh-copy-id <user@host>", "install this phone's key") { args, _ ->
             val key = remote?.publicKey()
             if (args.isEmpty()) print("usage: ssh-copy-id [user@]host", Style.ERR)

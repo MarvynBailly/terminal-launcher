@@ -54,6 +54,18 @@ interface Phone {
     /** Puts [text] on the clipboard. */
     fun copy(text: String): Boolean
 
+    /** Whether the phone is on its Tailscale network. */
+    fun tailnet(): Tailnet
+
+    /**
+     * Asks the Tailscale app to connect or disconnect. true means it was asked, not that it did:
+     * [tailnet] says when it has. false if there is no such app to ask.
+     */
+    fun tailscale(on: Boolean): Boolean
+
+    /** Brings the Tailscale app to the front. false if it is not installed. */
+    fun openTailscale(): Boolean
+
     /**
      * Reads the phone's own log of its screen and lock from [from] up to now. The answer comes
      * later, on the thread the shell runs on. It is null if the log cannot be read, which it cannot

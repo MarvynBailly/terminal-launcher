@@ -63,6 +63,12 @@ internal class FakePhone : Phone {
     override fun openPanel(panel: Panel): Boolean { panels += panel; return true }
     val copied = ArrayList<String>()
     override fun copy(text: String): Boolean { copied += text; return true }
+    var tailnet = Tailnet(installed = false, up = false)
+    val tailscaleAsked = ArrayList<Boolean>()
+    var tailscaleOpened = 0
+    override fun tailnet() = tailnet
+    override fun tailscale(on: Boolean): Boolean { tailscaleAsked += on; return tailnet.installed }
+    override fun openTailscale(): Boolean { tailscaleOpened++; return tailnet.installed }
     override fun setup() = listOfNotNull(
         SetupItem("home", "default home app", true),
         SetupItem("notifs", "read notifications", notifAccess),

@@ -1,6 +1,7 @@
 package com.terminallauncher.ui
 
 import android.os.SystemClock
+import android.view.HapticFeedbackConstants
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -90,6 +91,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.terminallauncher.TermSession
 import com.terminallauncher.shell.ChipKind
 import com.terminallauncher.shell.Cue
 import com.terminallauncher.shell.Fmt
@@ -125,6 +128,9 @@ private const val CUE_FRESH_MS = 2000L
 /** The lock screen's screensaver starts after this long without a touch, and gives up after [SAVER_LIMIT_MS]. */
 private const val SAVER_AFTER_MS = 30_000L
 private const val SAVER_LIMIT_MS = 10 * 60_000L
+
+/** How tall the row of chips above the keyboard is. */
+private val CHIP_ROW_HEIGHT = 48.dp
 
 /** A prompt for command lines, the launcher's own or another computer's, as opposed to one for an answer. */
 private fun takesCommands(prompt: Prompt?) = prompt?.kind == PromptKind.SHELL || prompt?.kind == PromptKind.REMOTE
@@ -198,6 +204,9 @@ fun TerminalScreen(shell: Shell, phone: Phone, rev: Int, wake: Int, visible: Boo
     val keyboard = LocalSoftwareKeyboardController.current
     val view = LocalView.current
     val list = rememberLazyListState()
+    // A full ssh session takes the place of the lines, the prompt and the chips for as long as it lasts.
+    val term = shell.screen as? TermSession
+    val termHost = remember { TermHost() }
 
     // Whatever is on screen when the terminal is first drawn is simply there. Only later lines print.
     val typist = remember { Typist((ids.lastOrNull() ?: -1L) + 1) }
@@ -212,8 +221,13 @@ fun TerminalScreen(shell: Shell, phone: Phone, rev: Int, wake: Int, visible: Boo
         field = TextFieldValue(text, TextRange(text.length))
     }
     fun raiseKeyboard() {
-        runCatching { focus.requestFocus() }
-        keyboard?.show()
+        val terminal = termHost.view
+        if (terminal != null) {
+            terminal.raise()
+        } else {
+            runCatching { focus.requestFocus() }
+            keyboard?.show()
+        }
     }
     /** Any touch or key: the idle clock starts over, and a running screensaver gives the screen back. */
     fun touched() {
@@ -277,6 +291,8 @@ fun TerminalScreen(shell: Shell, phone: Phone, rev: Int, wake: Int, visible: Boo
         histIdx = -1
         idle.touch()
     }
+    // when a full session ends, the prompt is back in the tree and takes the keyboard again
+    LaunchedEffect(term == null) { if (term == null && preview == null) raiseKeyboard() }
 
     /* ---- scenes: the screen powering on and off, and the lock dissolving after a right password ---- */
 
@@ -387,118 +403,136 @@ fun TerminalScreen(shell: Shell, phone: Phone, rev: Int, wake: Int, visible: Boo
             ) {
                 StatusLine(shell, phone, clock, rev, look, env, motion)
 
-                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                    val charWidth = with(LocalDensity.current) { (look.fontSize * look.advance).toDp() }
-                    val columns = (maxWidth / charWidth).toInt().coerceAtLeast(20)
-                    val allRows = remember(lines, ids, columns) { buildRows(lines, ids, columns) }
-                    val rows = remember(allRows, frontier) { allRows.filter { it.id < frontier } }
-                    val imeBottom = WindowInsets.ime.getBottom(LocalDensity.current)
-                    SideEffect {
-                        pageBefore.rows = rows
-                        shell.columns = columns
-                    }
-
-                    val rowEnv = RowEnv(
-                        palette = palette,
-                        base = base,
-                        charWidth = charWidth,
-                        width = maxWidth,
-                        phone = phone,
-                        clock = clock,
-                        bornAt = typist::bornAt,
-                        onRun = ::runTapped,
-                        onFill = ::fill,
-                        onBlank = ::raiseKeyboard,
-                        onLaunch = { if (motion && pose == null) launch = it },
-                        look = look,
-                        lookEnv = env,
-                        fixed = pose?.let { it.arriving ?: 1f },
-                    )
-
-                    // keep the end of the output in view when more arrives or the keyboard moves
-                    LaunchedEffect(rev, rows.size, imeBottom) { if (rows.isNotEmpty()) list.scrollToItem(rows.size - 1) }
-
-                    // The prompt sits under the list, not in it. A list rebuilds its items when most of
-                    // them change at once, as on `clear` or a burst of remote output, and a rebuilt text
-                    // field loses its focus and the keyboard. Out here it is one composition for good.
-                    // The list is only as tall as its rows, so the prompt still follows the last line.
-                    Column(Modifier.fillMaxSize()) {
-                        LazyColumn(Modifier.weight(1f, fill = false).fillMaxWidth(), state = list) {
-                            items(rows.size, key = { rows[it].key }) { i -> RowView(rows[i], rowEnv) }
+                if (term != null) {
+                    TermPane(term, shell, phone, termHost, look, env, ::touched)
+                } else {
+                    BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                        val charWidth = with(LocalDensity.current) { (look.fontSize * look.advance).toDp() }
+                        val columns = (maxWidth / charWidth).toInt().coerceAtLeast(20)
+                        val allRows = remember(lines, ids, columns) { buildRows(lines, ids, columns) }
+                        val rows = remember(allRows, frontier) { allRows.filter { it.id < frontier } }
+                        val imeBottom = WindowInsets.ime.getBottom(LocalDensity.current)
+                        // What a full terminal would measure if one opened now: its text is smaller, and
+                        // the extra keys take the place of the chips.
+                        val termFace = termTypeface(look.font)
+                        val termSize = shell.termSize
+                        val termGrid = remember(termFace, termSize, maxWidth, maxHeight, density) {
+                            with(density) {
+                                val (wide, tall) = termCell(termFace, termSize.sp.toPx())
+                                (maxWidth.toPx() / wide).toInt() to ((maxHeight + CHIP_ROW_HEIGHT - EXTRA_KEYS_HEIGHT).toPx() / tall).toInt()
+                            }
                         }
-                        PromptLine(
-                            prompt = prompt,
-                            hidden = printing,
-                            field = field,
+                        SideEffect {
+                            pageBefore.rows = rows
+                            shell.columns = columns
+                            shell.fullGrid = termGrid
+                        }
+
+                        val rowEnv = RowEnv(
                             palette = palette,
                             base = base,
+                            charWidth = charWidth,
+                            width = maxWidth,
+                            phone = phone,
+                            clock = clock,
+                            bornAt = typist::bornAt,
+                            onRun = ::runTapped,
+                            onFill = ::fill,
+                            onBlank = ::raiseKeyboard,
+                            onLaunch = { if (motion && pose == null) launch = it },
+                            onCopy = { text ->
+                                if (!shell.locked && text.isNotBlank() && phone.copy(text)) view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            },
                             look = look,
-                            focus = focus,
-                            onChange = { v ->
-                                touched()
-                                if (prompt != null) {
-                                    if ('\n' in v.text) submit(v.text.replace("\n", ""))
-                                    else {
-                                        if (v.text != field.text) histIdx = -1
-                                        field = v
-                                    }
-                                }
-                            },
-                            onSubmit = { submit(field.text) },
-                            onTab = { shell.complete(field.text)?.let { setField(it) } },
-                            onRecall = ::recall,
-                            onCancel = {
-                                shell.cancel(field.text)
-                                setField("")
-                                histIdx = -1
-                            },
-                            onClear = { shell.clear() },
+                            lookEnv = env,
+                            fixed = pose?.let { it.arriving ?: 1f },
                         )
-                    }
 
-                    // A posed scene is handed the page from before. A live one remembers it.
-                    val posedBefore = remember(pose, columns) { pose?.before?.let { (was, wasIds) -> buildRows(was, wasIds, columns) } }
-                    val before = posedBefore ?: playing?.before.orEmpty()
-                    if (playing != null && playing.showsBefore && before.isNotEmpty()) {
-                        PageFromBefore(
-                            scene = playing,
-                            before = before,
-                            env = RowEnv(
+                        // keep the end of the output in view when more arrives or the keyboard moves
+                        LaunchedEffect(rev, rows.size, imeBottom) { if (rows.isNotEmpty()) list.scrollToItem(rows.size - 1) }
+
+                        // The prompt sits under the list, not in it. A list rebuilds its items when most of
+                        // them change at once, as on `clear` or a burst of remote output, and a rebuilt text
+                        // field loses its focus and the keyboard. Out here it is one composition for good.
+                        // The list is only as tall as its rows, so the prompt still follows the last line.
+                        Column(Modifier.fillMaxSize()) {
+                            LazyColumn(Modifier.weight(1f, fill = false).fillMaxWidth(), state = list) {
+                                items(rows.size, key = { rows[it].key }) { i -> RowView(rows[i], rowEnv) }
+                            }
+                            PromptLine(
+                                prompt = prompt,
+                                hidden = printing,
+                                field = field,
                                 palette = palette,
                                 base = base,
-                                charWidth = charWidth,
-                                width = maxWidth,
-                                phone = phone,
-                                clock = clock,
-                                bornAt = { null },
-                                onRun = {},
-                                onFill = {},
-                                onBlank = {},
-                                onLaunch = {},
-                                dissolve = if (playing.cue == Cue.GRANTED) ({ playing.time.value }) else null,
                                 look = look,
-                                lookEnv = env,
-                                fixed = 1f,
-                            ),
-                        )
-                    }
-                }
+                                focus = focus,
+                                onChange = { v ->
+                                    touched()
+                                    if (prompt != null) {
+                                        if ('\n' in v.text) submit(v.text.replace("\n", ""))
+                                        else {
+                                            if (v.text != field.text) histIdx = -1
+                                            field = v
+                                        }
+                                    }
+                                },
+                                onSubmit = { submit(field.text) },
+                                onTab = { shell.complete(field.text)?.let { setField(it) } },
+                                onRecall = ::recall,
+                                onCancel = {
+                                    shell.cancel(field.text)
+                                    setField("")
+                                    histIdx = -1
+                                },
+                                onClear = { shell.clear() },
+                            )
+                        }
 
-                ChipRow(
-                    shell = shell,
-                    input = field.text,
-                    canRecall = takesCommands(prompt),
-                    browsingHistory = histIdx != -1,
-                    look = look,
-                    env = env,
-                    onFill = ::setField,
-                    onRun = ::runTapped,
-                    onRecall = ::recall,
-                    onKey = { key ->
-                        touched()
-                        shell.press(key)
-                    },
-                )
+                        // A posed scene is handed the page from before. A live one remembers it.
+                        val posedBefore = remember(pose, columns) { pose?.before?.let { (was, wasIds) -> buildRows(was, wasIds, columns) } }
+                        val before = posedBefore ?: playing?.before.orEmpty()
+                        if (playing != null && playing.showsBefore && before.isNotEmpty()) {
+                            PageFromBefore(
+                                scene = playing,
+                                before = before,
+                                env = RowEnv(
+                                    palette = palette,
+                                    base = base,
+                                    charWidth = charWidth,
+                                    width = maxWidth,
+                                    phone = phone,
+                                    clock = clock,
+                                    bornAt = { null },
+                                    onRun = {},
+                                    onFill = {},
+                                    onBlank = {},
+                                    onLaunch = {},
+                                    dissolve = if (playing.cue == Cue.GRANTED) ({ playing.time.value }) else null,
+                                    look = look,
+                                    lookEnv = env,
+                                    fixed = 1f,
+                                ),
+                            )
+                        }
+                    }
+
+                    ChipRow(
+                        shell = shell,
+                        input = field.text,
+                        canRecall = takesCommands(prompt),
+                        browsingHistory = histIdx != -1,
+                        look = look,
+                        env = env,
+                        onFill = ::setField,
+                        onRun = ::runTapped,
+                        onRecall = ::recall,
+                        onKey = { key ->
+                            touched()
+                            shell.press(key)
+                        },
+                    )
+                }
             }
 
             launch?.let { fx -> key(fx) { LaunchOverlay(fx, look, env, null) } }
@@ -588,8 +622,14 @@ private fun StatusLine(shell: Shell, phone: Phone, clock: Long, rev: Int, look: 
         buildAnnotatedString {
             fun say(text: String) = append(look.statusText(text))
             if (phone.torch() == true) withStyle(SpanStyle(color = palette.accent)) { say("torch ") }
-            // the line is short: while a track shows, its title gets the room the wifi marker had
-            if (track == null && phone.wifiOn()) say("wifi ")
+            // The tailnet is how the phone reaches its computers, so whether it is up is always on
+            // show: lit when it is, and plainly off when Tailscale is installed but not connected.
+            val net = phone.tailnet()
+            if (net.up) withStyle(SpanStyle(color = palette.ok)) { say(if (track == null) "tailnet " else "ts ") }
+            else if (net.installed && track == null) say("tailnet off ")
+            // the line is short: while a track shows, its title gets the room the wifi marker had,
+            // and a tailnet that is up says there is a network
+            if (track == null && !net.up && phone.wifiOn()) say("wifi ")
             if (!locked) phone.notifications()?.size?.takeIf { it > 0 }?.let {
                 if (news) {
                     withStyle(SpanStyle(color = palette.bg, background = palette.accent)) { say(" $it new ") }
@@ -745,7 +785,7 @@ private fun ChipRow(
     val found = shell.candidates(input)
     val palette = env.palette
     Row(
-        Modifier.fillMaxWidth().height(48.dp).horizontalScroll(rememberScrollState()),
+        Modifier.fillMaxWidth().height(CHIP_ROW_HEIGHT).horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {

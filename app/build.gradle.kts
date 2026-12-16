@@ -102,6 +102,9 @@ dependencies {
     implementation("androidx.core:core-ktx:1.12.0")
     // ssh
     implementation("com.github.mwiede:jsch:2.28.8")
+    // The terminal a full ssh session draws on: the screen, the escape codes and the keys. Only the
+    // emulator is used. The part of it that starts programs on the phone is never loaded.
+    implementation("com.github.termux.termux-app:terminal-emulator:v0.118.0")
 
     testImplementation("junit:junit:4.13.2")
     // Android's own JSON reader is only a stub off the phone. This is the same one, for the tests.

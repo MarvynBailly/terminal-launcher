@@ -8,6 +8,8 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
+import com.jcraft.jsch.Channel
+import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.HostKey
 import com.jcraft.jsch.HostKeyRepository
@@ -22,6 +24,7 @@ import com.terminallauncher.shell.Link
 import com.terminallauncher.shell.LinkEvents
 import com.terminallauncher.shell.Remote
 import com.terminallauncher.shell.RemoteKey
+import com.terminallauncher.shell.RemoteScreen
 import com.terminallauncher.shell.Target
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -51,10 +54,13 @@ import kotlin.concurrent.withLock
 /**
  * SSH for the shell, on top of JSch.
  *
- * Each connection runs on threads of its own and reports to the shell on the main thread. The far
- * end is asked for a terminal that does not echo and is too simple for colors or cursor moves, so
- * what comes back is plain lines. A Windows computer is asked for no terminal at all: the one it
- * would give redraws the screen instead of writing lines.
+ * Each connection runs on threads of its own and reports to the shell on the main thread.
+ *
+ * A full session asks the far end for a real terminal and hands everything it writes to a
+ * [TermSession], which the UI draws. A line session asks for a terminal that does not echo and is
+ * too simple for colors or cursor moves, so what comes back is plain lines; a Windows computer is
+ * then asked for no terminal at all, because the one it would give redraws the screen instead of
+ * writing lines.
  */
 class AndroidSsh(context: Context) : Remote {
     private val main = Handler(Looper.getMainLooper())
@@ -67,14 +73,17 @@ class AndroidSsh(context: Context) : Remote {
         null
     }
 
-    override fun open(target: Target, columns: Int, knownKey: String?, events: LinkEvents): Link =
-        Connection(target, columns, knownKey, events).also { it.start() }
+    override fun open(target: Target, columns: Int, rows: Int, knownKey: String?, events: LinkEvents, full: Boolean, command: String?): Link =
+        Connection(target, columns, rows, knownKey, events, full, command).also { it.start() }
 
     private inner class Connection(
         private val target: Target,
         private val columns: Int,
+        private val rows: Int,
         private val knownKey: String?,
         private val events: LinkEvents,
+        private val full: Boolean,
+        private val command: String?,
     ) : Link {
         /** What the shell answered: a Boolean for a host key, a String for a question, [CANCEL] to give up. */
         private val answers = LinkedBlockingQueue<Any>()
@@ -82,6 +91,13 @@ class AndroidSsh(context: Context) : Remote {
 
         /** Output read but not yet handed to the shell. Guarded by [lock]. */
         private val waiting = StringBuilder()
+
+        /** The same for a full session, whose output goes to its terminal as the bytes it came in. */
+        private val raw = ByteArrayOutputStream()
+
+        /** The terminal of a full session, from the moment the login is through. Main thread only. */
+        private var term: TermSession? = null
+        override val screen: RemoteScreen? get() = term
         private var flushQueued = false
         private val lock = ReentrantLock()
         private val drained = lock.newCondition()
@@ -89,7 +105,7 @@ class AndroidSsh(context: Context) : Remote {
         /** Nothing more is to be reported: the shell hung up, or it has been told the end. */
         @Volatile private var over = false
         @Volatile private var session: Session? = null
-        @Volatile private var channel: ChannelShell? = null
+        @Volatile private var channel: Channel? = null
         @Volatile private var stdin: OutputStream? = null
         @Volatile private var terminal = false
         private var lastQuestion: String? = null
@@ -123,12 +139,25 @@ class AndroidSsh(context: Context) : Remote {
 
                 val server = s.serverVersion.orEmpty()
                 val windows = "windows" in server.lowercase()
-                val ch = s.openChannel("shell") as ChannelShell
-                if (windows) {
-                    ch.setPty(false)
+                // A full session gets a real terminal, on Windows too. A line session gets a dumb one
+                // that does not echo, and none at all on Windows or for a single command.
+                val pty = full || (!windows && command == null)
+                val wide = columns.coerceIn(20, 500)
+                val tall = if (full) rows.coerceIn(TermSession.MIN_ROWS, 200) else ROWS
+                val type = if (full) "xterm-256color" else "dumb"
+                val ch: Channel = if (command != null) {
+                    (s.openChannel("exec") as ChannelExec).also {
+                        it.setCommand(command)
+                        it.setPty(pty)
+                        if (pty) it.setPtyType(type, wide, tall, 0, 0)
+                        if (pty && !full) it.setTerminalMode(NO_ECHO)
+                    }
                 } else {
-                    ch.setPtyType("dumb", columns.coerceIn(20, 500), ROWS, 0, 0)
-                    ch.setTerminalMode(NO_ECHO)
+                    (s.openChannel("shell") as ChannelShell).also {
+                        it.setPty(pty)
+                        if (pty) it.setPtyType(type, wide, tall, 0, 0)
+                        if (pty && !full) it.setTerminalMode(NO_ECHO)
+                    }
                 }
                 val out = ch.inputStream
                 val err = ch.extInputStream
@@ -136,12 +165,15 @@ class AndroidSsh(context: Context) : Remote {
                 channel = ch
                 ch.connect(CONNECT_MS)
                 if (over) return
-                terminal = !windows
-                post { events.opened(server, !windows) }
+                terminal = pty
+                post {
+                    if (full) term = TermSession(wide, tall, ::write, ::resize)
+                    events.opened(server, pty)
+                }
 
                 // With a terminal the far end mixes errors into its output. Without one they come apart.
-                if (windows) thread(name = "ssh ${target.host} errors", isDaemon = true) { pump(err) }
-                pump(out)
+                if (!pty) thread(name = "ssh ${target.host} errors", isDaemon = true) { pump(err) }
+                if (full) pumpRaw(out) else pump(out)
 
                 // The exit status can trail the end of the output by a moment.
                 var waited = 0
@@ -172,6 +204,46 @@ class AndroidSsh(context: Context) : Remote {
             }
         }
 
+        /** The same for a full session: the bytes as they are, for the terminal to make sense of. */
+        private fun pumpRaw(stream: InputStream) {
+            val chunk = ByteArray(16 * 1024)
+            try {
+                while (true) {
+                    val n = stream.read(chunk)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    val queue = lock.withLock {
+                        var patience = 100
+                        while (raw.size() > HIGH_WATER && !over && patience-- > 0) {
+                            drained.await(50, TimeUnit.MILLISECONDS)
+                        }
+                        raw.write(chunk, 0, n)
+                        !flushQueued.also { flushQueued = true }
+                    }
+                    if (queue) main.postDelayed(::flush, FLUSH_FULL_MS)
+                }
+            } catch (e: IOException) {
+                // the channel was closed under the read: the same as its end
+            }
+        }
+
+        /** The terminal changed size. A terminal on the far end is told, and redraws for the new one. */
+        private fun resize(columns: Int, rows: Int) {
+            try {
+                writer.execute {
+                    runCatching {
+                        when (val ch = channel) {
+                            is ChannelShell -> ch.setPtySize(columns, rows, 0, 0)
+                            is ChannelExec -> ch.setPtySize(columns, rows, 0, 0)
+                            else -> Unit
+                        }
+                    }
+                }
+            } catch (e: RejectedExecutionException) {
+                // already closed
+            }
+        }
+
         /**
          * Queues [text] for the shell. Bursts are handed over together a moment later, and a reader that
          * gets far ahead of the screen waits, which in turn slows the far end down.
@@ -189,14 +261,21 @@ class AndroidSsh(context: Context) : Remote {
         }
 
         private fun flush() {
+            var bytes: ByteArray? = null
             val text = lock.withLock {
                 flushQueued = false
                 val all = waiting.toString()
                 waiting.setLength(0)
+                if (raw.size() > 0) {
+                    bytes = raw.toByteArray()
+                    raw.reset()
+                }
                 drained.signalAll()
                 all
             }
-            if (!over && text.isNotEmpty()) events.output(text)
+            if (over) return
+            if (text.isNotEmpty()) events.output(text)
+            bytes?.let { term?.feed(it, it.size) }
         }
 
         private fun post(work: () -> Unit) = main.post { if (!over) work() }
@@ -386,6 +465,7 @@ class AndroidSsh(context: Context) : Remote {
         const val ALIVE_MS = 30_000
         const val ANSWER_MS = 120_000L
         const val FLUSH_MS = 30L
+        const val FLUSH_FULL_MS = 8L
         const val HIGH_WATER = 256 * 1024
         const val ROWS = 24
         val CANCEL = Any()

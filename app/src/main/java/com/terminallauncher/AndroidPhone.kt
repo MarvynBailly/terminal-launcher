@@ -24,6 +24,11 @@ import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
@@ -55,10 +60,16 @@ import com.terminallauncher.shell.ScreenLog
 import com.terminallauncher.shell.ScreenLogReader
 import com.terminallauncher.shell.SetupItem
 import com.terminallauncher.shell.SystemInfo
+import com.terminallauncher.shell.Tailnet
 import com.terminallauncher.shell.Track
+import java.net.Inet4Address
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
+
+/** The Tailscale app. */
+private const val TAILSCALE = "com.tailscale.ipn"
 
 /** The real phone behind the shell's [Phone] interface. */
 class AndroidPhone(private val ctx: Context) : Phone {
@@ -458,6 +469,76 @@ class AndroidPhone(private val ctx: Context) : Phone {
             MediaKey.NEXT -> controls.skipToNext()
         }
         return true
+    }
+
+    /* ---------------- tailscale ---------------- */
+
+    /** Each VPN that is up, with the address Tailscale gave the phone on it, or "" if it is some other VPN. */
+    private val vpns = ConcurrentHashMap<Network, String>()
+    private var tailscaleSeen = false
+    private var tailscaleCheckedAt = 0L
+
+    init {
+        // Android reports every VPN coming and going, so the status line never has to ask.
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        try {
+            ctx.getSystemService(ConnectivityManager::class.java).registerNetworkCallback(
+                request,
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) {
+                        vpns[network] = tailnetAddress(link).orEmpty()
+                        onChange()
+                    }
+
+                    override fun onLost(network: Network) {
+                        vpns.remove(network)
+                        onChange()
+                    }
+                },
+            )
+        } catch (e: Exception) {
+            // without it the tailnet only ever reads as down
+        }
+    }
+
+    /** The phone's address in 100.64.0.0/10, the range Tailscale hands out, if [link] has one. */
+    private fun tailnetAddress(link: LinkProperties): String? = link.linkAddresses
+        .mapNotNull { it.address as? Inet4Address }
+        .firstOrNull { (it.address[0].toInt() and 0xff) == 100 && (it.address[1].toInt() and 0xc0) == 0x40 }
+        ?.hostAddress
+
+    private fun tailscaleInstalled(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        if (tailscaleCheckedAt == 0L || now - tailscaleCheckedAt > 10_000) {
+            tailscaleCheckedAt = now
+            tailscaleSeen = ctx.packageManager.getLaunchIntentForPackage(TAILSCALE) != null
+        }
+        return tailscaleSeen
+    }
+
+    override fun tailnet(): Tailnet {
+        val address = vpns.values.firstOrNull { it.isNotEmpty() }
+        return Tailnet(installed = address != null || tailscaleInstalled(), up = address != null, address = address)
+    }
+
+    /** Tailscale takes these two broadcasts from other apps, for automation. */
+    override fun tailscale(on: Boolean): Boolean {
+        if (!tailscaleInstalled()) return false
+        return try {
+            val action = if (on) "$TAILSCALE.CONNECT_VPN" else "$TAILSCALE.DISCONNECT_VPN"
+            ctx.sendBroadcast(Intent(action).setClassName(TAILSCALE, "$TAILSCALE.IPNReceiver"))
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    override fun openTailscale(): Boolean {
+        val intent = ctx.packageManager.getLaunchIntentForPackage(TAILSCALE) ?: return false
+        return start(intent)
     }
 
     override fun copy(text: String): Boolean = try {

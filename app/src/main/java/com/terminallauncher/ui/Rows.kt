@@ -3,6 +3,8 @@ package com.terminallauncher.ui
 import android.os.SystemClock
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -34,6 +36,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -135,6 +138,8 @@ internal class RowEnv(
     val onFill: (String) -> Unit,
     val onBlank: () -> Unit,
     val onLaunch: (LaunchFx) -> Unit,
+    /** A line of text was held: its words go to the clipboard. */
+    val onCopy: (String) -> Unit = {},
     /** Milliseconds into the lock screen's dissolve, while the page is being dissolved. */
     val dissolve: (() -> Float)? = null,
     /** How everything is drawn, and what the look is told when it draws. */
@@ -208,7 +213,10 @@ private fun TextRowView(row: TextRow, env: RowEnv) {
         text = text,
         style = env.base,
         // a little more height where there is something to hit
-        modifier = Modifier.fillMaxWidth().then(entrance).then(around).padding(vertical = if (tappable) 4.dp else 0.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .held { env.onCopy(line.spans.joinToString("") { it.text }) }
+            .then(entrance).then(around).padding(vertical = if (tappable) 4.dp else 0.dp),
         onClick = { at ->
             val run = text.getStringAnnotations("run", at, at).firstOrNull()
             val fill = text.getStringAnnotations("fill", at, at).firstOrNull()
@@ -486,6 +494,38 @@ private fun PlayerRowView(row: PlayerRow, env: RowEnv) {
                     modifier = Modifier.tap { press(if (track.playing) MediaKey.PAUSE else MediaKey.PLAY) }.padding(vertical = 4.dp),
                 )
                 BasicText("next", style = key, modifier = Modifier.tap { press(MediaKey.NEXT) }.padding(vertical = 4.dp))
+            }
+        }
+    }
+}
+
+/**
+ * Calls [onHold] when a finger rests on this without moving. It watches touches on their way down
+ * and takes none of them until then, so a tap or a scroll still reaches whatever is underneath.
+ * Once it has fired, the lift that follows is swallowed and is not a tap.
+ */
+@Composable
+internal fun Modifier.held(onHold: () -> Unit): Modifier {
+    val current by rememberUpdatedState(onHold)
+    return pointerInput(Unit) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val gone = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val finger = event.changes.firstOrNull { it.id == down.id }
+                    if (finger == null || !finger.pressed) break
+                    if ((finger.position - down.position).getDistance() > viewConfiguration.touchSlop) break
+                }
+                true
+            }
+            if (gone == null) {
+                current()
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    event.changes.forEach { it.consume() }
+                    if (event.changes.none { it.pressed }) break
+                }
             }
         }
     }

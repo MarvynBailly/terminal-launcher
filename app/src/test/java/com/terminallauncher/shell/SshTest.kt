@@ -6,7 +6,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-private class FakeLink : Link {
+private class FakeLink(override val screen: RemoteScreen? = null) : Link {
     val trusted = ArrayList<Boolean>()
     val answers = ArrayList<String?>()
     val sent = ArrayList<String>()
@@ -28,12 +28,19 @@ private class FakeRemote : Remote {
     lateinit var events: LinkEvents
     var link = FakeLink()
     override fun publicKey() = key
-    override fun open(target: Target, columns: Int, knownKey: String?, events: LinkEvents): Link {
+    var rows = 0
+    var full = false
+    var command: String? = null
+    override fun open(target: Target, columns: Int, rows: Int, knownKey: String?, events: LinkEvents, full: Boolean, command: String?): Link {
         opened += target
         this.columns = columns
+        this.rows = rows
         this.knownKey = knownKey
         this.events = events
-        link = FakeLink()
+        this.full = full
+        this.command = command
+        // a full session has a terminal from the moment it opens
+        link = FakeLink(if (full) object : RemoteScreen {} else null)
         return link
     }
 }
@@ -53,12 +60,12 @@ class SshTest {
     private fun Shell.text() = rows().joinToString("\n")
     private fun Shell.chips(input: String) = candidates(input)!!.items.map { it.text }
 
-    /** A shell logged in to a computer it already knows. */
+    /** A shell logged in to a computer it already knows, for a session of plain lines. */
     private fun session(server: String = "SSH-2.0-OpenSSH_9.6p1 Ubuntu", terminal: Boolean = true): Shell {
         store.put("ssh_key_desktop", "ED25519 SHA256:abc")
         val s = shell()
         s.columns = 80
-        s.submit("ssh alex@desktop")
+        s.submit("ssh -T alex@desktop")
         remote.events.hostKey("ED25519", "SHA256:abc")
         remote.events.opened(server, terminal)
         return s
@@ -197,8 +204,6 @@ class SshTest {
         val before = remote.opened.size
         s.submit("ssh alex@desktop -p 99999")
         assertEquals("ssh: no port '99999'", s.rows().last())
-        s.submit("ssh alex@desktop uptime")
-        assertEquals("ssh: log in first, then type the command there", s.rows().last())
         s.submit("ssh -X alex@desktop")
         assertEquals("ssh: no option -X", s.rows().last())
         s.submit("ssh alex@")
@@ -321,7 +326,7 @@ class SshTest {
     @Test fun theChipsAreKeysDuringASession() {
         val s = shell()
         store.put("ssh_key_desktop", "ED25519 SHA256:abc")
-        s.submit("ssh alex@desktop")
+        s.submit("ssh -T alex@desktop")
         assertEquals(listOf("cancel"), s.chips(""))
         assertTrue(s.candidates("")!!.items.all { it.kind == ChipKind.KEY })
         remote.events.hostKey("ED25519", "SHA256:abc")
@@ -386,6 +391,140 @@ class SshTest {
         assertTrue(remote.link.sent.isEmpty())
     }
 
+    /* ---------- a full terminal ---------- */
+
+    /** A shell logged in to a computer it already knows, with a full terminal. */
+    private fun fullSession(line: String = "ssh alex@desktop"): Shell {
+        store.put("ssh_key_desktop", "ED25519 SHA256:abc")
+        val s = shell()
+        s.columns = 40
+        s.fullGrid = 62 to 31
+        s.submit(line)
+        remote.events.hostKey("ED25519", "SHA256:abc")
+        remote.events.opened("SSH-2.0-OpenSSH_for_Windows_9.5", true)
+        return s
+    }
+
+    @Test fun sshAsksForAFullTerminalOfTheSizeThatFits() {
+        val s = fullSession()
+        assertTrue(remote.full)
+        assertEquals(62, remote.columns)
+        assertEquals(31, remote.rows)
+        assertNull(remote.command)
+        assertEquals("the UI draws the terminal", remote.link.screen, s.screen)
+        assertNull("and there is no prompt of the launcher's under it", s.prompt)
+        assertEquals("desktop", s.remoteHost)
+    }
+
+    @Test fun dashTAsksForLinesOfTheLaunchersOwnWidth() {
+        val s = session()
+        assertFalse(remote.full)
+        assertEquals(80, remote.columns)
+        assertEquals(24, remote.rows)
+        assertNull(s.screen)
+    }
+
+    @Test fun whatFollowsTheComputerIsRunThere() {
+        val s = fullSession("ssh -p 2200 alex@desktop claude --continue")
+        assertEquals(Target("alex", "desktop", 2200), remote.opened.last())
+        assertEquals("claude --continue", remote.command)
+        assertTrue(remote.full)
+        assertEquals("only the login is remembered, not the command", "alex@desktop:2200", store.get("ssh_hosts"))
+
+        remote.events.closed(null)
+        assertNull(s.screen)
+        assertEquals("Connection to desktop closed.", s.rows().last())
+        assertEquals(PromptKind.SHELL, s.prompt!!.kind)
+    }
+
+    @Test fun aFullSessionIsLeftFromItsMenu() {
+        val s = fullSession()
+        s.press("^C")
+        assertTrue("the keys of a line session are not its keys", remote.link.pressed.isEmpty())
+        s.press("disconnect")
+        assertTrue(remote.link.closed)
+        assertNull(s.screen)
+        assertEquals("Disconnected from desktop.", s.rows().last())
+        assertEquals(PromptKind.SHELL, s.prompt!!.kind)
+    }
+
+    @Test fun aFullSessionOutlivesTheScreenTurningOff() {
+        val s = fullSession()
+        assertFalse("no password, so the terminal does not lock", s.lock())
+        assertFalse(remote.link.closed)
+        s.wake()
+        assertEquals(remote.link.screen, s.screen)
+        assertNull(s.prompt)
+    }
+
+    @Test fun aFullSessionWaitsBehindTheLock() {
+        vault.password = "pw"
+        store.put("ssh_key_desktop", "ED25519 SHA256:abc")
+        val s = shell()
+        s.submit("pw")
+        s.submit("ssh alex@desktop")
+        remote.events.hostKey("ED25519", "SHA256:abc")
+        remote.events.opened("SSH-2.0-OpenSSH_9.6", true)
+        val link = remote.link
+
+        assertTrue(s.lock())
+        assertFalse(link.closed)
+        assertNull("nothing of it shows on the lock page", s.screen)
+        s.wake()
+        assertEquals(PromptKind.LOGIN, s.prompt!!.kind)
+        s.submit("wrong")
+        assertFalse(link.closed)
+        assertNull(s.screen)
+        assertNull("the lock page does not say where it is connected", s.remoteHost)
+        assertNull("nor offer its keys", s.candidates(""))
+        s.press(Shell.KEY_DISCONNECT)
+        assertFalse("and it cannot be ended from there", link.closed)
+
+        s.submit("pw")
+        assertEquals(link.screen, s.screen)
+        assertNull(s.prompt)
+        assertEquals("desktop", s.remoteHost)
+    }
+
+    @Test fun aSessionThatEndsBehindTheLockIsMentionedAfterLogin() {
+        vault.password = "pw"
+        store.put("ssh_key_desktop", "ED25519 SHA256:abc")
+        val s = shell()
+        s.submit("pw")
+        s.submit("ssh alex@desktop")
+        remote.events.hostKey("ED25519", "SHA256:abc")
+        remote.events.opened("SSH-2.0-OpenSSH_9.6", true)
+        s.lock()
+        s.wake()
+        remote.events.closed("the connection was lost")
+        assertEquals(PromptKind.LOGIN, s.prompt!!.kind)
+        assertFalse(s.text().contains("lost"))
+
+        s.submit("pw")
+        assertEquals(PromptKind.SHELL, s.prompt!!.kind)
+        assertTrue(s.text().contains("ssh: the connection was lost"))
+        assertNull(s.screen)
+    }
+
+    @Test fun copyIdNeverAsksForAFullTerminal() {
+        val s = shell()
+        store.put("ssh_key_desktop", "ED25519 SHA256:abc")
+        s.submit("ssh-copy-id alex@desktop")
+        assertFalse(remote.full)
+        remote.events.closed("stop")
+        s.submit("ssh-copy-id alex@desktop uptime")
+        assertEquals("ssh-copy-id: it takes a computer and nothing after it", s.rows().last())
+    }
+
+    @Test fun theSizeOfTheTerminalsTextIsKept() {
+        val s = shell()
+        assertEquals(12f, s.termSize)
+        s.termSize = 300f
+        assertEquals(28f, s.termSize)
+        s.termSize = 10.5f
+        assertEquals(10.5f, Shell(phone, store, vault, remote) { time }.termSize)
+    }
+
     /* ---------- the lock ---------- */
 
     @Test fun theScreenTurningOffEndsTheSession() {
@@ -402,7 +541,7 @@ class SshTest {
         store.put("ssh_key_desktop", "ED25519 SHA256:abc")
         val s = shell()
         s.submit("pw")
-        s.submit("ssh alex@desktop")
+        s.submit("ssh -T alex@desktop")
         remote.events.hostKey("ED25519", "SHA256:abc")
         remote.events.opened("SSH-2.0-OpenSSH_9.6", true)
         val link = remote.link

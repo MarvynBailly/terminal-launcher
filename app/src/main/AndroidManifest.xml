@@ -17,6 +17,8 @@
         tools:ignore="ProtectedPermissions" />
     <!-- the wifi marker in the status line -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- the tailnet marker in the status line: hears when a VPN comes up or goes down -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- `ssh` and `weather`: the only two things in the app that open a connection -->
     <uses-permission android:name="android.permission.INTERNET" />
 

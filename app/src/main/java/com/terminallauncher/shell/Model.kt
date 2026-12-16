@@ -77,6 +77,12 @@ data class SystemInfo(
 /** What the phone's media player is on. [durationMs] is 0 when the player does not say. */
 data class Track(val title: String, val artist: String, val playing: Boolean, val positionMs: Long, val durationMs: Long)
 
+/**
+ * The phone's Tailscale network. It is [up] while the phone is connected to it, and [address] is
+ * then the phone's address there. Without the app [installed] there is nothing to turn on.
+ */
+data class Tailnet(val installed: Boolean, val up: Boolean, val address: String? = null)
+
 enum class MediaKey { PREVIOUS, PLAY, PAUSE, NEXT }
 
 enum class Panel { WIFI, BLUETOOTH }

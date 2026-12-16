@@ -43,7 +43,8 @@ Then open "Terminal Launcher", run `setup`, and tap `home` to make it the defaul
 | `theme [name]` | the stock look's colors: `default`, `green`, `amber`, `eink`, `nord`, `gruvbox`, `dracula`, `solarized`, `synthwave` or `paper` |
 | `saver [name]` | the lock screen's screensaver: `rain`, `stars`, `life`, `clock`, `shuffle` or `off`; `saver show` previews it |
 | `fx [on\|off]` | turn the animations on or off |
-| `ssh [user@]host [-p port]` | log in to another computer; `ssh` alone lists the ones you have used |
+| `ssh [user@]host [-p port] [command]` | a full terminal on another computer, or one command there; `ssh` alone lists the ones you have used |
+| `tailscale [up\|down\|open]` | whether the phone is on your tailnet; connect or disconnect it, or open the Tailscale app |
 | `ssh key`, `ssh-copy-id <host>` | show this phone's SSH key, or add it to a computer so it stops asking for a password |
 | `ssh forget <host>` | forget a computer's saved fingerprint |
 | `alias [name=cmd]` | define shortcuts (`ll` is `ls -l`) |
@@ -54,7 +55,7 @@ Then open "Terminal Launcher", run `setup`, and tap `home` to make it the defaul
 
 The chips above the keyboard complete what you are typing, and `↑` recalls earlier commands.
 App names in `ls` output can be tapped. A mistyped command offers the nearest match; tapping it
-puts it at the prompt.
+puts it at the prompt. Holding a finger on a line of output copies that line.
 
 ## Looks
 
@@ -104,20 +105,35 @@ screensaver off.
 
 ## SSH
 
-`ssh alex@desktop` logs in to another computer and hands it the prompt. Each line you type runs
-there and what it prints appears in the terminal, until `exit` or the `disconnect` chip brings the
-launcher's `$` back. With Tailscale or WireGuard running on the phone, a computer on that network
-is reached by the name or address it has there.
+`ssh alex@desktop` logs in to another computer and gives it the whole screen: a real terminal, the
+kind Termux has, that programs can draw on. `vim`, `htop`, `tmux`, `less` and `claude` run in it
+as they do at a desk. `exit` there, or `disconnect` in the menu, brings the launcher's `$` back.
 
-This is a line terminal, not a full one:
+- **One command:** `ssh alex@desktop claude` runs just that and comes back when it ends. An alias
+  makes it one word: `alias cc=ssh alex@desktop claude`.
+- **The keys a phone lacks** are in two rows above the keyboard, the same ones Termux has: `ESC`,
+  `TAB`, `CTRL`, `ALT`, the arrows, `HOME`, `END`, `PGUP` and `PGDN`. `CTRL` and `ALT` hold for
+  the next key, so `CTRL` then `c` is Ctrl+C. The arrows and page keys repeat while held. Holding
+  `TAB` sends Shift+Tab. The keyboard types one key at a time, with nothing suggested or corrected.
+- **Scrolling:** drag to scroll back through what has left the screen. In a program that fills the
+  screen the same drag is sent to it as the arrow keys, or as the mouse wheel if it asks for one.
+- **Copy and paste:** hold a finger on the terminal. The word under it is selected and a menu
+  opens: `copy`, `paste`, `disconnect`. Drag on without lifting to select more, or tap anywhere to
+  stretch the selection to there, scrolling in between if it is long. A program that copies by
+  itself, as `claude` and `tmux` do, reaches the phone's clipboard too.
+- **Text size:** pinch. The size is kept.
+- **Plain lines:** `ssh -T alex@desktop` is the terminal the launcher had before: each line you
+  type runs there and what it prints is added to the launcher's own page, with `^C`, `^D` and
+  `disconnect` as chips. Nothing that draws the screen works in it, and a Windows computer has
+  no `^C` there.
 
-- **Works:** anything that prints lines, such as `ls`, `cd`, `git`, `tail`, `systemctl` or
-  `docker ps`, and anything that asks a question. A password prompt, such as the one `sudo` shows,
-  is typed unseen.
-- **Does not work:** programs that draw the whole screen, such as `vim`, `htop`, `top` and `tmux`.
-  A pager like `less` still pages: `q` and Enter leaves it.
-- **Chips:** `^C` stops the running command, `^D` ends input, `disconnect` hangs up, and `↑`
-  recalls what you typed in this session.
+**Tailscale.** With Tailscale on the phone, a computer on your tailnet is reached by the name or
+address it has there. The status line says `tailnet` while the phone is connected and
+`tailnet off` while it is not, and so does the login summary. `tailscale up` and `tailscale down`
+connect and disconnect without leaving the terminal, and `tailscale` alone shows which it is and
+the phone's address. `ssh` to a bare name, a `.ts.net` name or a tailnet address turns Tailscale
+on first if it is off, then connects. If Tailscale does not answer within a few seconds, such as
+before it has ever been set up, `tailscale open` brings up its app.
 
 **Logging in.** The phone makes its own key the first time one is needed. `ssh key` shows the
 public half, and `ssh-copy-id user@host` logs in once with the password and adds the key there,
@@ -128,14 +144,18 @@ to trust it. From then on the fingerprint is checked without a word, and a compu
 different one is refused with a warning. `ssh forget <host>` drops a saved fingerprint, for a
 computer that was reinstalled.
 
-**Windows computers** are not asked for a terminal, because the one they give redraws the screen
-instead of printing lines. Commands work the same, but there is no `^C`: `disconnect` is how to
-stop one. `ssh-copy-id` leaves them alone too, so the key has to be added there by hand.
+**Windows computers** get a full terminal like any other. `ssh-copy-id` leaves them alone, so the
+key has to be added there by hand: for an administrator account it goes in
+`C:\ProgramData\ssh\administrators_authorized_keys`.
 
 **What protects it.** The private key stays on the phone, encrypted with a key that Android's
 keystore holds and will not give out. If a launcher password is set, `ssh` asks for it again unless
-it was typed in the last five minutes. A session ends when the screen turns off. `ssh` and
-`weather` are the only parts of the launcher that use the network.
+it was typed in the last five minutes. A full terminal stays connected when the screen turns off,
+so what runs in it carries on: with a launcher password it is hidden behind the lock until the
+password is typed, and without one only Android's lock stands in front of it. Android may still
+drop the connection once the phone has slept for a while; for work that must outlive that, run
+`tmux` on the computer. A `-T` session ends when the screen turns off. `ssh` and `weather` are the
+only parts of the launcher that use the network.
 
 A computer set up to offer only an Ed25519 host key needs a phone whose Android can check one.
 Android 14 cannot, and `ssh` then says the two have no method in common. Computers set up the
@@ -226,7 +246,9 @@ Jetpack Compose: `ui/TerminalScreen.kt` is the screen, `ui/Rows.kt` draws each k
 Each look is one object in `ui/looks/`, a subclass of `Look`: `docs/writing-a-look.md` says how
 to write one, and `bash tools/shots.sh <look>` draws any moment of it on the desktop to look at.
 SSH follows the same split: `shell/Remote.kt` is what the shell asks for and how a remote shell's
-output becomes lines, and `AndroidSsh.kt` provides it with the JSch library. So does the weather:
+output becomes lines, and `AndroidSsh.kt` provides it with the JSch library. A full terminal is
+`TermSession.kt`, which is Termux's emulator fed by the connection, drawn by `ui/TermView.kt`
+with the extra keys and the clipboard menu in `ui/TermPane.kt`. So does the weather:
 `shell/Weather.kt` is what the shell asks for, and `OpenMeteo.kt` fetches and reads it.
 `shell/ScreenTime.kt` adds Android's log of the screen and the lock up into days of use.
 `demo/index.html` is the original browser mock-up.
@@ -258,6 +280,8 @@ Mono and Tiny5 under the SIL Open Font License, and Special Elite under the Apac
 Geist Mono and Tiny5 are single weights cut from their variable fonts, and Rajdhani, Shippori
 Mincho, Anton and Tiny5 are cut down to Latin characters.
 SSH connections are made with [JSch](https://github.com/mwiede/jsch), under BSD-style licenses
-(`licenses/JSch-LICENSE.txt`).
+(`licenses/JSch-LICENSE.txt`). The full terminal is the terminal emulator of
+[Termux](https://github.com/termux/termux-app), under the Apache License 2.0
+(`licenses/Termux-terminal-emulator-LICENSE.txt`).
 Weather data is by [Open-Meteo](https://open-meteo.com), under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).

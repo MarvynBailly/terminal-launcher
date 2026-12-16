@@ -21,12 +21,23 @@ interface Remote {
     fun publicKey(): String?
 
     /**
-     * Starts logging in to [target], for a terminal [columns] wide. [knownKey] is the kind of key the
+     * Starts logging in to [target], for a terminal [columns] wide and [rows] tall. [knownKey] is the kind of key the
      * computer showed last time, if it has been here before: it is asked for that kind again, so a
      * computer with several keys is not mistaken for a different one.
+     *
+     * With [full] the far end is given a real terminal, one that programs can draw on: once the
+     * login is through, [Link.screen] is that terminal and nothing arrives through
+     * [LinkEvents.output]. With a [command] the far end runs that in place of a shell, and the
+     * connection closes when it ends.
      */
-    fun open(target: Target, columns: Int, knownKey: String?, events: LinkEvents): Link
+    fun open(target: Target, columns: Int, rows: Int, knownKey: String?, events: LinkEvents, full: Boolean = false, command: String? = null): Link
 }
+
+/**
+ * A full terminal that another computer draws on. The shell only knows that there is one: the UI
+ * draws it and sends it the keys.
+ */
+interface RemoteScreen
 
 /** What a connection reports. Every call arrives on the shell's thread, and never from inside a call to [Link]. */
 interface LinkEvents {
@@ -53,6 +64,9 @@ interface LinkEvents {
 }
 
 interface Link {
+    /** The terminal the far end draws on, once a login that asked for a full one is through. */
+    val screen: RemoteScreen? get() = null
+
     fun trust(yes: Boolean)
 
     /** null gives up on the login. */
