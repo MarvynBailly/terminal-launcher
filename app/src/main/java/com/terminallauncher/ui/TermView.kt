@@ -51,7 +51,7 @@ internal fun termCell(typeface: Typeface, sizePx: Float): Pair<Float, Int> {
  * its plain background.
  */
 @SuppressLint("ViewConstructor")
-internal class TermView(context: Context, private val mods: TermMods) : View(context) {
+internal class TermView(context: Context, private val mods: TermMods) : View(context), KeyTaker {
     var session: TermSession? = null
         set(value) {
             if (field === value) return
@@ -550,7 +550,7 @@ internal class TermView(context: Context, private val mods: TermMods) : View(con
     /* ---------------- keys ---------------- */
 
     /** A key of the extra row, or of a keyboard: an arrow, Tab, Escape. The Ctrl and Alt of the extra row apply. */
-    fun press(code: Int, shift: Boolean = false) {
+    override fun press(code: Int, shift: Boolean) {
         val s = session ?: return
         var held = if (shift) TermSession.MOD_SHIFT else 0
         if (mods.ctrl) held = held or TermSession.MOD_CTRL
@@ -560,7 +560,7 @@ internal class TermView(context: Context, private val mods: TermMods) : View(con
     }
 
     /** Characters from the keyboard or the extra row. */
-    fun type(text: CharSequence) {
+    override fun type(text: CharSequence) {
         val s = session ?: return
         var i = 0
         while (i < text.length) {

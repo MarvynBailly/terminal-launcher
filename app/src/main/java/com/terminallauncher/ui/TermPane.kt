@@ -3,7 +3,6 @@ package com.terminallauncher.ui
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Typeface
-import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -59,6 +58,12 @@ internal class TermMods {
     }
 }
 
+/** Whatever the extra keys type into: a full terminal, or the launcher's own prompt. */
+internal interface KeyTaker {
+    fun press(code: Int, shift: Boolean = false)
+    fun type(text: CharSequence)
+}
+
 /** The terminal view that is on screen, for whoever has to bring its keyboard up. */
 internal class TermHost {
     var view: TermView? = null
@@ -77,16 +82,15 @@ internal fun termTypeface(font: FontFamily): Typeface {
 }
 
 /**
- * A full ssh session: the terminal the far end draws on, a menu for the clipboard that opens when the
- * terminal is held, and above the keyboard the keys a phone keyboard lacks.
+ * A full ssh session: the terminal the far end draws on, and a menu for the clipboard that opens when
+ * the terminal is held. The extra keys under it belong to the screen, which has them at every prompt.
  */
 @Composable
-internal fun ColumnScope.TermPane(term: TermSession, shell: Shell, phone: Phone, host: TermHost, look: Look, env: LookEnv, onTouched: () -> Unit) {
+internal fun ColumnScope.TermPane(term: TermSession, shell: Shell, phone: Phone, host: TermHost, mods: TermMods, look: Look, env: LookEnv, onTouched: () -> Unit) {
     val palette = env.palette
     val density = LocalDensity.current
     val typeface = termTypeface(look.font)
     val sizePx = with(density) { shell.termSize.sp.toPx() }
-    val mods = remember { TermMods() }
     var menu by remember { mutableStateOf(false) }
     val touched by rememberUpdatedState(onTouched)
     val root = LocalView.current
@@ -147,12 +151,6 @@ internal fun ColumnScope.TermPane(term: TermSession, shell: Shell, phone: Phone,
             }
         }
     }
-
-    ExtraKeys(mods, palette, env) { act ->
-        touched()
-        root.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-        host.view?.let(act)
-    }
 }
 
 @Composable
@@ -180,8 +178,8 @@ private class ExtraKey(
     val label: String,
     val repeats: Boolean = false,
     val mod: ((TermMods) -> Boolean)? = null,
-    val hold: ((TermView) -> Unit)? = null,
-    val press: (TermView) -> Unit,
+    val hold: ((KeyTaker) -> Unit)? = null,
+    val press: (KeyTaker) -> Unit,
 )
 
 private fun key(label: String, code: Int, repeats: Boolean = false) = ExtraKey(label, repeats) { it.press(code) }
@@ -212,8 +210,12 @@ private fun extraKeys(mods: TermMods): List<List<ExtraKey>> = listOf(
 private const val HOLD_MS = 380L
 private const val REPEAT_MS = 55L
 
+/**
+ * The keys a phone keyboard lacks, in two rows above it. They are there at every prompt, the login
+ * included, so the bottom of the screen is the same wherever the typing goes.
+ */
 @Composable
-private fun ExtraKeys(mods: TermMods, palette: Palette, env: LookEnv, act: ((TermView) -> Unit) -> Unit) {
+internal fun ExtraKeys(mods: TermMods, palette: Palette, env: LookEnv, act: ((KeyTaker) -> Unit) -> Unit) {
     val keys = remember(mods) { extraKeys(mods) }
     val send by rememberUpdatedState(act)
     val style = env.base.copy(fontSize = 12.sp, lineHeight = 14.sp, color = palette.fg)

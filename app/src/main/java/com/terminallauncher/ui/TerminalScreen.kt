@@ -12,6 +12,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -207,6 +210,8 @@ fun TerminalScreen(shell: Shell, phone: Phone, rev: Int, wake: Int, visible: Boo
     // A full ssh session takes the place of the lines, the prompt and the chips for as long as it lasts.
     val term = shell.screen as? TermSession
     val termHost = remember { TermHost() }
+    val mods = remember { TermMods() }
+    val scope = rememberCoroutineScope()
 
     // Whatever is on screen when the terminal is first drawn is simply there. Only later lines print.
     val typist = remember { Typist((ids.lastOrNull() ?: -1L) + 1) }
@@ -267,6 +272,67 @@ fun TerminalScreen(shell: Shell, phone: Phone, rev: Int, wake: Int, visible: Boo
             setField(draft)
             histIdx = -1
         } else setField(past[histIdx])
+    }
+    fun cancelLine() {
+        shell.cancel(field.text)
+        setField("")
+        histIdx = -1
+    }
+    fun cursorTo(at: Int) {
+        field = field.copy(selection = TextRange(at.coerceIn(0, field.text.length)))
+    }
+    fun typeAtCursor(text: String) {
+        val cut = field.selection
+        histIdx = -1
+        field = TextFieldValue(field.text.replaceRange(cut.min, cut.max, text), TextRange(cut.min + text.length))
+    }
+    /** A letter typed while the extra row's Ctrl is held: what it does at a shell prompt on a computer. */
+    fun control(letter: Char) {
+        val text = field.text
+        val at = field.selection.min.coerceIn(0, text.length)
+        when (letter.lowercaseChar()) {
+            'c' -> cancelLine()
+            'd' -> shell.press(Shell.KEY_END)
+            'l' -> shell.clear()
+            'a' -> cursorTo(0)
+            'e' -> cursorTo(text.length)
+            'u' -> field = TextFieldValue(text.substring(at), TextRange(0))
+            'k' -> field = TextFieldValue(text.substring(0, at), TextRange(at))
+            'w' -> {
+                val from = text.substring(0, at).trimEnd().lastIndexOf(' ') + 1
+                field = TextFieldValue(text.removeRange(from, at), TextRange(from))
+            }
+        }
+    }
+    // The extra keys, when what they type into is the launcher's own prompt and not a full terminal.
+    val promptKeys = object : KeyTaker {
+        override fun press(code: Int, shift: Boolean) {
+            mods.used()
+            when (code) {
+                TermSession.KEY_PAGE_UP, TermSession.KEY_PAGE_DOWN -> {
+                    val page = list.layoutInfo.viewportSize.height * 0.8f
+                    scope.launch { list.scrollBy(if (code == TermSession.KEY_PAGE_UP) -page else page) }
+                }
+                TermSession.KEY_ESCAPE -> if (field.text.isNotEmpty()) {
+                    setField("")
+                    histIdx = -1
+                } else shell.press(Shell.KEY_CANCEL)
+                else -> if (prompt != null) when (code) {
+                    TermSession.KEY_UP -> recall(1)
+                    TermSession.KEY_DOWN -> recall(-1)
+                    TermSession.KEY_LEFT -> cursorTo(if (field.selection.collapsed) field.selection.min - 1 else field.selection.min)
+                    TermSession.KEY_RIGHT -> cursorTo(if (field.selection.collapsed) field.selection.max + 1 else field.selection.max)
+                    TermSession.KEY_HOME -> cursorTo(0)
+                    TermSession.KEY_END -> cursorTo(field.text.length)
+                    TermSession.KEY_TAB -> shell.complete(field.text)?.let { setField(it) }
+                }
+            }
+        }
+
+        override fun type(text: CharSequence) {
+            mods.used()
+            if (prompt != null) typeAtCursor(text.toString())
+        }
     }
     fun pickSaver(): String =
         if (shell.saver != Shell.SAVER_SHUFFLE) shell.saver
@@ -404,7 +470,7 @@ fun TerminalScreen(shell: Shell, phone: Phone, rev: Int, wake: Int, visible: Boo
                 StatusLine(shell, phone, clock, rev, look, env, motion)
 
                 if (term != null) {
-                    TermPane(term, shell, phone, termHost, look, env, ::touched)
+                    TermPane(term, shell, phone, termHost, mods, look, env, ::touched)
                 } else {
                     BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                         val charWidth = with(LocalDensity.current) { (look.fontSize * look.advance).toDp() }
@@ -413,13 +479,13 @@ fun TerminalScreen(shell: Shell, phone: Phone, rev: Int, wake: Int, visible: Boo
                         val rows = remember(allRows, frontier) { allRows.filter { it.id < frontier } }
                         val imeBottom = WindowInsets.ime.getBottom(LocalDensity.current)
                         // What a full terminal would measure if one opened now: its text is smaller, and
-                        // the extra keys take the place of the chips.
+                        // it has the room of the chips as well.
                         val termFace = termTypeface(look.font)
                         val termSize = shell.termSize
                         val termGrid = remember(termFace, termSize, maxWidth, maxHeight, density) {
                             with(density) {
                                 val (wide, tall) = termCell(termFace, termSize.sp.toPx())
-                                (maxWidth.toPx() / wide).toInt() to ((maxHeight + CHIP_ROW_HEIGHT - EXTRA_KEYS_HEIGHT).toPx() / tall).toInt()
+                                (maxWidth.toPx() / wide).toInt() to ((maxHeight + CHIP_ROW_HEIGHT).toPx() / tall).toInt()
                             }
                         }
                         SideEffect {
@@ -469,7 +535,12 @@ fun TerminalScreen(shell: Shell, phone: Phone, rev: Int, wake: Int, visible: Boo
                                 focus = focus,
                                 onChange = { v ->
                                     touched()
-                                    if (prompt != null) {
+                                    val held = mods.ctrl
+                                    val typed = v.selection.min - 1
+                                    if (mods.ctrl || mods.alt) mods.used()
+                                    if (prompt != null && held && v.text.length == field.text.length + 1 && typed in v.text.indices) {
+                                        control(v.text[typed])      // the letter itself is not typed
+                                    } else if (prompt != null) {
                                         if ('\n' in v.text) submit(v.text.replace("\n", ""))
                                         else {
                                             if (v.text != field.text) histIdx = -1
@@ -480,11 +551,7 @@ fun TerminalScreen(shell: Shell, phone: Phone, rev: Int, wake: Int, visible: Boo
                                 onSubmit = { submit(field.text) },
                                 onTab = { shell.complete(field.text)?.let { setField(it) } },
                                 onRecall = ::recall,
-                                onCancel = {
-                                    shell.cancel(field.text)
-                                    setField("")
-                                    histIdx = -1
-                                },
+                                onCancel = ::cancelLine,
                                 onClear = { shell.clear() },
                             )
                         }
@@ -520,18 +587,23 @@ fun TerminalScreen(shell: Shell, phone: Phone, rev: Int, wake: Int, visible: Boo
                     ChipRow(
                         shell = shell,
                         input = field.text,
-                        canRecall = takesCommands(prompt),
-                        browsingHistory = histIdx != -1,
                         look = look,
                         env = env,
                         onFill = ::setField,
                         onRun = ::runTapped,
-                        onRecall = ::recall,
                         onKey = { key ->
                             touched()
                             shell.press(key)
                         },
                     )
+                }
+
+                // The same two rows whatever is above them, so nothing under the text moves when a
+                // session opens or the terminal locks.
+                ExtraKeys(mods, palette, env) { act ->
+                    touched()
+                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    act(termHost.view ?: promptKeys)
                 }
             }
 
@@ -754,9 +826,11 @@ private fun PromptLine(
             keyboardOptions = KeyboardOptions(
                 capitalization = KeyboardCapitalization.None,
                 autoCorrectEnabled = false,
-                // the password type also stops the keyboard from suggesting or learning what is typed
-                keyboardType = if (mask) KeyboardType.Password else KeyboardType.Ascii,
-                imeAction = ImeAction.Go,
+                // The password type stops the keyboard from suggesting or learning what is typed, and it is
+                // the keyboard a full terminal gets: the same one at every prompt, so it never changes
+                // under the fingers. No action either, so its Enter key looks the same too.
+                keyboardType = KeyboardType.Password,
+                imeAction = ImeAction.None,
             ),
             keyboardActions = KeyboardActions(onAny = { onSubmit() }),
             decorationBox = { inner ->
@@ -773,13 +847,10 @@ private fun PromptLine(
 private fun ChipRow(
     shell: Shell,
     input: String,
-    canRecall: Boolean,
-    browsingHistory: Boolean,
     look: Look,
     env: LookEnv,
     onFill: (String) -> Unit,
     onRun: (String) -> Unit,
-    onRecall: (Int) -> Unit,
     onKey: (String) -> Unit,
 ) {
     val found = shell.candidates(input)
@@ -790,9 +861,6 @@ private fun ChipRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (found == null) return@Row                        // no chips on the lock screen
-        // phone keyboards have no arrow keys, so history gets chips of its own
-        if (canRecall && shell.history.isNotEmpty()) Chip("↑", palette.dim, look, env) { onRecall(1) }
-        if (canRecall && browsingHistory) Chip("↓", palette.dim, look, env) { onRecall(-1) }
         for (item in found.items.take(8)) {
             val color = when (item.kind) {
                 ChipKind.APP -> palette.app

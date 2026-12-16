@@ -53,7 +53,13 @@ Then open "Terminal Launcher", run `setup`, and tap `home` to make it the defaul
 | `setup [name]` | list or grant the access the launcher needs |
 | `lock`, `clear`, `help` | lock the terminal, clear the screen, list commands |
 
-The chips above the keyboard complete what you are typing, and `↑` recalls earlier commands.
+The chips above the keyboard complete what you are typing. Under them, at every prompt and on the
+login page too, are two rows of the keys a phone keyboard lacks, the same ones Termux has: `↑` and
+`↓` recall earlier commands, `←`, `→`, `HOME` and `END` move along the line, `TAB` completes, `ESC`
+empties the line, and `PGUP` and `PGDN` scroll the page. `CTRL` holds for the next letter: `CTRL`
+then `c` cancels the line, `l` clears the page, and `a`, `e`, `u`, `k` and `w` edit the line as
+they do in a shell. The keyboard itself is the plain one a terminal gets, with nothing suggested,
+so the bottom of the screen is the same at the login, at the prompt and inside an ssh session.
 App names in `ls` output can be tapped. A mistyped command offers the nearest match; tapping it
 puts it at the prompt. Holding a finger on a line of output copies that line.
 
@@ -111,9 +117,9 @@ as they do at a desk. `exit` there, or `disconnect` in the menu, brings the laun
 
 - **One command:** `ssh alex@desktop claude` runs just that and comes back when it ends. An alias
   makes it one word: `alias cc=ssh alex@desktop claude`.
-- **The keys a phone lacks** are in two rows above the keyboard, the same ones Termux has: `ESC`,
-  `TAB`, `CTRL`, `ALT`, the arrows, `HOME`, `END`, `PGUP` and `PGDN`. `CTRL` and `ALT` hold for
-  the next key, so `CTRL` then `c` is Ctrl+C. The arrows and page keys repeat while held. Holding
+- **The two rows of keys** above the keyboard go to the other computer while a session is open:
+  `ESC`, `TAB`, `CTRL`, `ALT`, the arrows, `HOME`, `END`, `PGUP` and `PGDN`. `CTRL` and `ALT` hold
+  for the next key, so `CTRL` then `c` is Ctrl+C. The arrows and page keys repeat while held. Holding
   `TAB` sends Shift+Tab. The keyboard types one key at a time, with nothing suggested or corrected.
 - **Scrolling:** drag to scroll back through what has left the screen. In a program that fills the
   screen the same drag is sent to it as the arrow keys, or as the mouse wheel if it asks for one.
